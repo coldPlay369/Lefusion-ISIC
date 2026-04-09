@@ -685,6 +685,15 @@ class GaussianDiffusion_Nolatent(nn.Module):
                 (b,), i, device=device, dtype=torch.long), cond=cond, cond_scale=cond_scale)
         return img
 
+    @torch.inference_mode()
+    def p_sample_loop_from_image(self, img, t_start, cond=None, cond_scale=1.):
+        device = self.betas.device
+        b = img.shape[0]
+        for i in tqdm(reversed(range(0, t_start)), desc='sampling loop time step', total=t_start):
+            img = self.p_sample(img, torch.full(
+                (b,), i, device=device, dtype=torch.long), cond=cond, cond_scale=cond_scale)
+        return img
+
 
     @torch.inference_mode()
     def p_sample_loop_repaint(self,
@@ -738,6 +747,11 @@ class GaussianDiffusion_Nolatent(nn.Module):
             mask = (gt_keep_mask == 1).float()
         elif self.data_type == 'emidec':
             mask = ((gt_keep_mask == 3) | (gt_keep_mask == 4)).float()
+        elif self.data_type == 'isic':
+            # ISIC 的 gt_keep_mask 中，1 表示病灶（需要生成的区域），0 表示背景（需要保留的区域）
+            # 所以我们把 mask 设为 gt_keep_mask，后面再用 mask.eq(0) 翻转它，使得 1 代表背景，0 代表病灶
+            mask = gt_keep_mask.float()
+            
         mask = mask.eq(0) 
         alpha_cumprod = _extract_into_tensor(
             self.alphas_cumprod, t, x.shape)
@@ -828,7 +842,20 @@ class GaussianDiffusion_Nolatent(nn.Module):
                 tokenize(cond), return_cls_repr=self.text_use_bert_cls)
             cond = cond.to(device)
         x_recon = self.denoise_fn(**dict(x=x_noisy, time=t, cond=cond, **kwargs))
-        if self.data_type == 'lidc' :
+        
+        if self.data_type == 'isic':
+            # ISIC 属于 2D 像素级扩散，根据新思路，这里也使用 mask 让模型专注于局部病灶学习
+            # mask 的形状为 [B, 1, H, W]，需要适配到 noise 和 x_recon 的 [B, 3, H, W]
+            noise = noise * mask
+            x_recon = x_recon * mask
+            
+            if self.loss_type == 'l1':
+                loss = F.l1_loss(noise, x_recon)
+            elif self.loss_type == 'l2':
+                loss = F.mse_loss(noise, x_recon)
+            else:
+                raise NotImplementedError()
+        elif self.data_type == 'lidc' :
             noise = noise * mask
             x_recon = x_recon * mask
             if self.loss_type == 'l1':
@@ -860,8 +887,16 @@ class GaussianDiffusion_Nolatent(nn.Module):
         else:
             h = None
         b, device, img_size, = x.shape[0], x.device, self.image_size
-        check_shape(x, 'b c f h w', c=self.channels,
-                    f=self.num_frames, h=img_size, w=img_size)
+        
+        # 兼容 2D 图像 (ISIC) 和 3D 图像 (LIDC/EMIDEC)
+        if x.ndim == 4:
+            # 对于 ISIC 皮肤镜图像: [B, C, H, W]
+            check_shape(x, 'b c h w', c=self.channels, h=img_size, w=img_size)
+        else:
+            # 对于 3D 体数据: [B, C, F, H, W]
+            check_shape(x, 'b c f h w', c=self.channels,
+                        f=self.num_frames, h=img_size, w=img_size)
+            
         t = torch.randint(0, self.num_timesteps, (b,), device=device).long().to(self.device)
         cond = h
         return self.p_losses(**dict(x_start=x, t=t, mask=mask, cond=cond, *args, **kwargs))
@@ -999,7 +1034,9 @@ class Trainer(object):
                     self.scaler.scale(
                         loss / self.gradient_accumulate_every).backward()
 
-                print(f'{self.step}: {loss.item()}')
+                # 每隔 100 个实际训练步打印一次日志，避免刷屏和占用过多硬盘空间
+                if self.step % 1000 == 0 and i == 0:
+                    print(f'Step {self.step} / {self.train_num_steps}: loss = {loss.item():.4f}', flush=True)
 
             log = {'loss': loss.item()}
 

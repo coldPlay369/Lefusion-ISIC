@@ -8,13 +8,14 @@ from omegaconf import DictConfig
 from get_dataset.get_dataset import get_train_dataset
 import torch
 from ddpm.unet import UNet
+from ddpm.unet_diffusers import MedicalConditionUNet
 import torch.nn as nn
 
 @hydra.main(config_path='config', config_name='base_cfg', version_base=None)
 def run(cfg: DictConfig):
     torch.cuda.set_device(cfg.model.gpus)
     data_type = cfg.dataset.data_type.lower()
-    if data_type not in ['lidc', 'emidec']:
+    if data_type not in ['lidc', 'emidec', 'isic']:
         raise ValueError("Wrong data type")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -30,6 +31,13 @@ def run(cfg: DictConfig):
             in_ch=cfg.model.diffusion_num_channels,
             out_ch=cfg.model.diffusion_num_channels,
             spatial_dims=3
+        )
+    elif cfg.model.denoising_fn == 'DiffusersUNet':
+        model = MedicalConditionUNet(
+            sample_size=cfg.model.diffusion_img_size,
+            in_channels=cfg.model.diffusion_num_channels,
+            out_channels=cfg.model.diffusion_num_channels,
+            cross_attention_dim=cfg.model.cond_dim, # 这里传入 512
         )
     else:
         raise ValueError(f"Model {cfg.model.denoising_fn} doesn't exist")

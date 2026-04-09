@@ -1,0 +1,18 @@
+# 模型权重与检查点
+*.pth
+*.pt
+*.ckpt
+checkpoints/
+weights/
+
+# 数据集与图像日志
+datasets/
+data/
+logs/
+runs/
+
+# Python 缓存与虚拟环境
+__pycache__/
+*.pyc
+venv/
+.env
