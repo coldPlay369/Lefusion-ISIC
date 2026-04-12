@@ -93,5 +93,6 @@ class DermoscopyCaptionDataset(Dataset):
         return {
             'data': image_tensor,       # [3, H, W], 范围 [-1, 1]
             'label': mask_tensor,       # [1, H, W], 范围 [0, 1]
-            'cond': context_features    # [8, d_model]
+            'cond': context_features,   # [8, d_model]
+            'image_id': image_id        # 方便推理时指定图片
         }

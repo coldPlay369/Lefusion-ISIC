@@ -1,6 +1,7 @@
 import os
 import sys
 import torch
+import torch.nn.functional as F
 import hydra
 from omegaconf import DictConfig
 from tqdm import tqdm
@@ -77,6 +78,18 @@ def main(cfg: DictConfig):
     # Assuming test/val set for inference
     inference_dir = dataset_root.replace('train', 'val') if 'train' in dataset_root else dataset_root
     
+    # ---------------------------------------------------------
+    # 修改：支持指定单张图片进行推理
+    # ---------------------------------------------------------
+    # 您可以在配置文件中或者在这里直接硬编码您想要推理的图片名字（不带后缀，例如 "17_ISIC_0009945"）
+    # 假设图片在 /hd4t/zjq/projects/data/ISIC/val/image 下
+    target_image_id = getattr(cfg.model, 'target_image_id', None) # 优先从配置读取
+    # 如果想直接在代码里改，可以取消注释下面这行并填入图片ID
+    target_image_id = "17_ISIC_0001769" 
+    
+    if target_image_id is not None:
+        print(f"Targeting single image: {target_image_id}")
+        
     dl = get_inference_dataloader(
         dataset_root_dir=inference_dir,
         test_txt_dir='',
@@ -90,52 +103,68 @@ def main(cfg: DictConfig):
     
     print(f"Starting counterfactual inference... Results will be saved to {output_dir}")
 
-    # RePaint configuration
-    class Conf:
-        def get(self, key, default_val=None):
-            return getattr(self, key, default_val)
-            
-        def get_inpa_mask(self, x):
-            return torch.zeros_like(x) # Fallback mask method
-            
-    conf = Conf()
-    conf.inpa_inj_sched_prev_cumnoise = False
-    conf.schedule_jump_params = {
-        't_T': cfg.model.timesteps,
-        'n_sample': 1,
-        'jump_length': 5,
-        'jump_n_sample': 5
-    }
-
     for idx, batch in enumerate(tqdm(dl, desc="Inference")):
+        current_image_id = batch.get('image_id', [None])[0]
+        
+        # ---------------------------------------------------------
+        # 修改：如果指定了单张图片，且当前图片不匹配，则跳过
+        # ---------------------------------------------------------
+        if target_image_id is not None and current_image_id != target_image_id:
+            continue
+            
+        print(f"\nProcessing image: {current_image_id}")
+        
         original_img = batch['data'].to(device) # [1, 3, 256, 256], range [-1, 1]
         mask = batch['label'].to(device) # [1, 1, 256, 256]
         original_cond = batch['cond'].to(device) # [1, 8, 512]
         
         # User requested to use the original condition directly without modification
-        target_cond = original_cond
+        # target_cond = original_cond
+        
+        # ---------------------------------------------------------
+        # 修改：读取新的反事实特征
+        # ---------------------------------------------------------
+        target_feature_dir = "/hd4t/zjq/projects/data/ISIC/val/counterfact_features"
+        # 假设新特征的文件名也是基于 current_image_id 命名的（例如 "17_ISIC_0009945.pt"）
+        target_cond = load_target_condition(target_feature_dir, current_image_id).to(device)
+        
+        # Unconditional context for CFG
+        uncond = torch.zeros_like(original_cond).to(device)
 
-        # --- Counterfactual Generation Process (RePaint) ---
+        # --- Counterfactual Generation Process (DDIM Exact Inversion) ---
         
-        model_kwargs = {
-            'gt': original_img,
-            'gt_keep_mask': mask  # 1 for lesion, 0 for background
-        }
+        # 1. Forward Inversion: x0 -> xT
+        num_ddim_steps = 50
+        # 必须设为 0，让模型从纯噪声重新生成病灶区域
+        skip_steps = 15 
         
-        # We start from pure noise for the whole image. The RePaint logic inside diffusion.py 
-        # will automatically enforce the background to be original_img (plus appropriate noise at each timestep).
-        b, c, h, w = original_img.shape
-        shape = (b, c, h, w)
-        
-        counterfactual_img = diffusion.p_sample_loop_repaint(
-            shape=shape,
-            model_kwargs=model_kwargs,
-            device=device,
-            progress=True, # 开启内部进度条，方便查看生成过程
-            conf=conf,
-            cond=target_cond,
-            cond_scale=5.0 
+        # 【重要修复】：正向反演时，通常不使用 CFG（即 cfg_scale=1.0）
+        # 否则会将图像特征推向极端分布，导致反向生成时失去控制
+        xT, zs, xts = diffusion.ddim_forward_process(
+            x0=original_img,
+            cond=original_cond,
+            uncond=uncond,
+            cfg_scale=1.0,  # 修复：设为 1.0
+            num_steps=num_ddim_steps,
+            mask=mask, # 恢复为使用原始掩码
+            skip_steps=skip_steps
         )
+        
+        # 2. Reverse Generation with Mask Injection: xT -> x0'
+        # 此时使用目标条件 target_cond 和较大的 cfg_scale 来强烈引导生成
+        counterfactual_img = diffusion.ddim_reverse_process(
+            xT=xT,
+            mask=mask, # 恢复为使用原始掩码
+            xts=xts,
+            target_cond=target_cond,
+            uncond=uncond,
+            cfg_scale=10.0, # 反向生成时使用强引导（10.0~15.0）
+            num_steps=num_ddim_steps,
+            skip_steps=skip_steps
+        )
+        
+        # Enforce exact background preservation (prevents any floating point or mask boundary artifacts)
+        counterfactual_img = mask * counterfactual_img + (1 - mask) * original_img
         
         # --- Save Results ---
         # Convert [-1, 1] back to [0, 1]
@@ -155,9 +184,13 @@ def main(cfg: DictConfig):
         combined.paste(orig_pil, (0, 0))
         combined.paste(cf_pil, (w, 0))
         
-        combined.save(os.path.join(output_dir, f"sample_{idx}_counterfactual.png"))
+        combined.save(os.path.join(output_dir, f"sample_{current_image_id}_counterfactual.png"))
         
-        if idx >= 2: # 先生成3张图片(idx: 0, 1, 2)进行快速测试
+        # 如果指定了单张图片，处理完这一张后即可直接退出
+        if target_image_id is not None:
+            break
+            
+        if idx >= 8: # 先生成3张图片(idx: 0, 1, 2)进行快速测试
             break
 
     print("Inference completed.")

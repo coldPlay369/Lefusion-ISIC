@@ -13,7 +13,7 @@ gradient_accumulate_every: 2
 ema_decay: 0.995
 amp: True
 num_sample_rows: 1
-results_folder: 'LeFusion/LeFusion_Model/ISIC'
+results_folder: /hd4t/zjq/projects/LeFusion/LeFusion_Model/ISIC/cfg=5.0
 num_workers: 4
 save_and_sample_every: 1000
 load_milestone: False

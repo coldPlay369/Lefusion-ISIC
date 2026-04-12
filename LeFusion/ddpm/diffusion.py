@@ -881,6 +881,110 @@ class GaussianDiffusion_Nolatent(nn.Module):
                 raise NotImplementedError()
         return loss
 
+    @torch.inference_mode()
+    def ddim_forward_process(self, x0, cond, uncond, cfg_scale=5.0, num_steps=50, mask=None, skip_steps=0):
+        """
+        DDIM Deterministic Forward Inversion (eta=0): x0 -> xT
+        """
+        device = x0.device
+        b = x0.shape[0]
+        
+        step_ratio = self.num_timesteps // num_steps
+        timesteps = torch.arange(0, self.num_timesteps, step_ratio, device=device).long()
+        
+        xt = x0.clone()
+        xts = [xt.clone()]
+        
+        if mask is not None:
+            noise_bg = torch.randn_like(x0)
+            mask_expanded = mask.expand_as(x0)
+        
+        for i in tqdm(range(num_steps - skip_steps), desc="DDIM Forward Inversion"):
+            t = timesteps[i]
+            t_tensor = torch.full((b,), t, device=device, dtype=torch.long)
+            
+            if isinstance(self.denoise_fn, torch.nn.DataParallel):
+                noise_cond = self.denoise_fn.module(xt, time=t_tensor, cond=cond)
+                noise_uncond = self.denoise_fn.module(xt, time=t_tensor, cond=uncond)
+            else:
+                noise_cond = self.denoise_fn(xt, time=t_tensor, cond=cond)
+                noise_uncond = self.denoise_fn(xt, time=t_tensor, cond=uncond)
+                
+            noise_pred = noise_uncond + cfg_scale * (noise_cond - noise_uncond)
+            
+            alpha_bar_t = self.alphas_cumprod[t]
+            next_t = timesteps[i+1] if i < num_steps - 1 else self.num_timesteps - 1
+            alpha_bar_t_next = self.alphas_cumprod[next_t]
+            
+            beta_prod_t = 1 - alpha_bar_t
+            pred_x0 = (xt - beta_prod_t ** 0.5 * noise_pred) / alpha_bar_t ** 0.5
+            pred_x0 = pred_x0.clamp(-1., 1.)
+            
+            # Deterministic direction to next sample (eta=0)
+            next_sample_direction = (1 - alpha_bar_t_next) ** 0.5 * noise_pred
+            xt_next = alpha_bar_t_next ** 0.5 * pred_x0 + next_sample_direction
+            
+            if mask is not None:
+                xt_bg = alpha_bar_t_next ** 0.5 * x0 + (1 - alpha_bar_t_next) ** 0.5 * noise_bg
+                xt = mask_expanded * xt_next + (1 - mask_expanded) * xt_bg
+            else:
+                xt = xt_next
+                
+            xts.append(xt.clone())
+            
+        return xt, None, xts # return None for zs (not used in eta=0)
+
+    @torch.inference_mode()
+    def ddim_reverse_process(self, xT, mask, xts, target_cond, uncond, cfg_scale=5.0, num_steps=50, skip_steps=0):
+        """
+        DDIM Reverse Generation with Mask: xT -> x0
+        """
+        device = xT.device
+        b = xT.shape[0]
+        
+        step_ratio = self.num_timesteps // num_steps
+        timesteps = torch.arange(0, self.num_timesteps, step_ratio, device=device).long()
+        timesteps = torch.flip(timesteps, [0]) # Reverse order: T -> 0
+        
+        # Adjust start step based on skip_steps
+        start_step = skip_steps
+        
+        xt = xT.clone()
+        
+        for i in tqdm(range(start_step, num_steps), desc="DDIM Reverse Generation"):
+            t = timesteps[i]
+            t_tensor = torch.full((b,), t, device=device, dtype=torch.long)
+            
+            if isinstance(self.denoise_fn, torch.nn.DataParallel):
+                noise_cond = self.denoise_fn.module(xt, time=t_tensor, cond=target_cond)
+                noise_uncond = self.denoise_fn.module(xt, time=t_tensor, cond=uncond)
+            else:
+                noise_cond = self.denoise_fn(xt, time=t_tensor, cond=target_cond)
+                noise_uncond = self.denoise_fn(xt, time=t_tensor, cond=uncond)
+                
+            noise_pred = noise_uncond + cfg_scale * (noise_cond - noise_uncond)
+            
+            alpha_bar_t = self.alphas_cumprod[t]
+            prev_t = timesteps[i+1] if i < num_steps - 1 else 0
+            alpha_bar_t_prev = self.alphas_cumprod[prev_t] if prev_t > 0 else torch.tensor(1.0, device=device)
+            
+            beta_prod_t = 1 - alpha_bar_t
+            pred_x0 = (xt - beta_prod_t ** 0.5 * noise_pred) / alpha_bar_t ** 0.5
+            pred_x0 = pred_x0.clamp(-1., 1.)
+            
+            # Deterministic direction to prev sample (eta=0)
+            pred_sample_direction = (1 - alpha_bar_t_prev) ** 0.5 * noise_pred
+            xt_pred = alpha_bar_t_prev ** 0.5 * pred_x0 + pred_sample_direction
+            
+            # Mask Injection: replace background with forward trajectory
+            target_idx = num_steps - 1 - i
+            xt_orig = xts[target_idx]
+            
+            mask_expanded = mask.expand_as(xt)
+            xt = mask_expanded * xt_pred + (1 - mask_expanded) * xt_orig
+            
+        return xt
+
     def forward(self, x, mask, *args, **kwargs):
         if isinstance(x, tuple):
             x, h = x

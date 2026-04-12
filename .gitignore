@@ -16,3 +16,6 @@ __pycache__/
 *.pyc
 venv/
 .env
+
+
+LeFusion_Model/
